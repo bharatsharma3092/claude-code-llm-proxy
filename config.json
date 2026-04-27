@@ -1,0 +1,43 @@
+{
+  "_comment": "LLM Proxy config. Use ${ENV_VAR} for secrets. Remove unused providers.",
+  "server": { "host": "0.0.0.0", "port": 8082 },
+  "providers": [
+    {
+      "name": "openai",    "type": "openai",
+      "base_url": "https://api.openai.com/v1",
+      "api_key": "${OPENAI_API_KEY}"
+    },
+    {
+      "name": "openrouter", "type": "openai",
+      "base_url": "https://openrouter.ai/api/v1",
+      "api_key": "${OPENROUTER_API_KEY}",
+      "extra_headers": { "HTTP-Referer": "https://github.com/llm-proxy", "X-Title": "LLM Proxy" }
+    },
+    {
+      "name": "azure",     "type": "openai",
+      "base_url": "https://<YOUR_RESOURCE>.openai.azure.com/openai/deployments",
+      "api_key": "${AZURE_OPENAI_API_KEY}",
+      "extra_headers": { "api-version": "2024-02-01" }
+    },
+    {
+      "name": "lmstudio",  "type": "openai",
+      "base_url": "http://localhost:1234/v1",
+      "api_key": "lm-studio"
+    },
+    {
+      "name": "google",    "type": "google",
+      "base_url": "https://generativelanguage.googleapis.com",
+      "api_key": "${GOOGLE_API_KEY}"
+    },
+    {
+      "name": "ollama",    "type": "ollama",
+      "base_url": "http://localhost:11434",
+      "api_key": ""
+    },
+    {
+      "name": "ollama-cloud", "type": "ollama",
+      "base_url": "https://YOUR_OLLAMA_HOST:11434",
+      "api_key": "${OLLAMA_API_KEY}"
+    }
+  ]
+}
