@@ -2,16 +2,20 @@
 """
 LLM Proxy — Anthropic-Compatible Gateway
 Supports OpenAI-compatible, Google Generative AI, and Ollama providers.
-Set ANTHROPIC_BASE_URL=http://localhost:8082 and run `claude`.
+
+QUICK START:
+  python proxy.py                         # HTTP  → ANTHROPIC_BASE_URL=http://localhost:8082
+  python proxy.py --https                 # HTTPS → ANTHROPIC_BASE_URL=https://localhost:8082
+  python proxy.py --ssl-cert cert.pem --ssl-key key.pem  # Custom certs
 """
-import asyncio, json, os, uuid
+import argparse, asyncio, json, os, ssl, uuid
 from typing import Any, AsyncGenerator, Dict, List
 import httpx, uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 
-app = FastAPI(title="LLM Proxy — Anthropic Gateway", version="1.0.0")
+app = FastAPI(title="LLM Proxy — Anthropic Gateway", version="1.1.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True,
                    allow_methods=["*"], allow_headers=["*"])
 
@@ -48,8 +52,14 @@ async def _openai_models(provider, client):
     return []
 
 async def _google_models(provider, client):
+    """Fetch Google Gemini models. Returns only models supporting generateContent."""
     key = resolve(provider.get("api_key", ""))
-    if not key: return []
+    if not key:
+        print(f"  [WARN] Google provider '{provider['name']}' has no API key — skipping.")
+        return []
+    # Support override model list in config (avoids API quota on startup)
+    if provider.get("models"):
+        return [{"id": m, "name": m} for m in provider["models"]]
     try:
         r = await client.get(
             "https://generativelanguage.googleapis.com/v1beta/models",
@@ -61,6 +71,8 @@ async def _google_models(provider, client):
                     mid = m["name"].replace("models/", "")
                     out.append({"id": mid, "name": m.get("displayName", mid)})
             return out
+        else:
+            print(f"  [WARN] Google model list returned HTTP {r.status_code}: {r.text[:200]}")
     except Exception as e:
         print(f"  [WARN] Google model fetch failed: {e}")
     return []
@@ -83,7 +95,7 @@ async def _ollama_models(provider, client):
 async def refresh_models():
     global model_registry
     registry = {}
-    print("\n Refreshing models from all providers...")
+    print("\n🔄 Refreshing models from all providers...")
     async with httpx.AsyncClient() as client:
         for prov in providers:
             ptype = prov.get("type", "openai").lower()
@@ -99,7 +111,7 @@ async def refresh_models():
                                   "display_name": m.get("name", m["id"]), "proxy_id": mid}
             print(f"     + {len(models)} model(s)")
     model_registry = registry
-    print(f"\n Total models available: {len(model_registry)}\n")
+    print(f"\n✅ Total models available: {len(model_registry)}\n")
 
 @app.on_event("startup")
 async def startup():
@@ -121,6 +133,7 @@ async def models_refresh():
 
 @app.get("/v1/models")
 async def list_models():
+    """List all models in Anthropic format (compatible with Claude Code /claude desktop)."""
     data = [{"type": "model", "id": mid, "display_name": info["display_name"],
              "created_at": "2024-01-01T00:00:00Z"}
             for mid, info in model_registry.items()]
@@ -288,6 +301,16 @@ async def _route_google(body, provider, orig_id):
     if body.get("tools"):
         g_body["tools"] = [{"functionDeclarations":[{"name":t["name"],"description":t.get("description",""),
             "parameters":t.get("input_schema",{})} for t in body["tools"]]}]
+
+    is_stream = body.get("stream", False)
+    if is_stream:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{orig_id}:streamGenerateContent"
+        return StreamingResponse(
+            _stream_google(url, key, g_body, body.get("model")),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+        )
+
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{orig_id}:generateContent"
     async with httpx.AsyncClient() as client:
         try:
@@ -314,12 +337,84 @@ async def _route_google(body, provider, orig_id):
         "usage":{"input_tokens":usage_meta.get("promptTokenCount",0),
                  "output_tokens":usage_meta.get("candidatesTokenCount",0)}})
 
+async def _stream_google(url, key, g_body, model_id) -> AsyncGenerator[str,None]:
+    """Stream Google Gemini responses in Anthropic SSE format."""
+    msg_id = f"msg_{uuid.uuid4().hex[:24]}"
+    out_tokens = 0
+
+    def sse(event, data): return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+    yield sse("message_start", {"type": "message_start", "message": {"id": msg_id, "type": "message",
+        "role": "assistant", "content": [], "model": model_id, "stop_reason": None, "stop_sequence": None,
+        "usage": {"input_tokens": 0, "output_tokens": 0}}})
+    yield sse("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})
+    yield sse("ping", {"type": "ping"})
+
+    async with httpx.AsyncClient() as client:
+        async with client.stream("POST", url, params={"key": key, "alt": "sse"}, json=g_body, timeout=180.0) as resp:
+            async for raw in resp.aiter_lines():
+                if not raw.startswith("data: "): continue
+                payload = raw[6:].strip()
+                if not payload: continue
+                try: chunk = json.loads(payload)
+                except: continue
+                candidate = (chunk.get("candidates") or [{}])[0]
+                parts = candidate.get("content", {}).get("parts", [])
+                for p in parts:
+                    text = p.get("text", "")
+                    if text:
+                        out_tokens += 1
+                        yield sse("content_block_delta", {"type": "content_block_delta", "index": 0,
+                            "delta": {"type": "text_delta", "text": text}})
+
+    yield sse("content_block_stop", {"type": "content_block_stop", "index": 0})
+    yield sse("message_delta", {"type": "message_delta",
+        "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+        "usage": {"output_tokens": out_tokens}})
+    yield sse("message_stop", {"type": "message_stop"})
+
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="LLM Proxy — Anthropic-Compatible Gateway")
+    parser.add_argument("--https", action="store_true", help="Enable HTTPS (requires --ssl-cert and --ssl-key, or auto-generates self-signed)")
+    parser.add_argument("--ssl-cert", default=os.environ.get("SSL_CERT_FILE", "cert.pem"), help="Path to SSL certificate file")
+    parser.add_argument("--ssl-key",  default=os.environ.get("SSL_KEY_FILE",  "key.pem"),  help="Path to SSL private key file")
+    parser.add_argument("--port", type=int, default=None, help="Override port")
+    args = parser.parse_args()
+
     cfg  = load_config()
-    srv  = cfg.get("server",{})
-    host = srv.get("host","0.0.0.0")
-    port = int(os.environ.get("PROXY_PORT", srv.get("port",8082)))
-    print(f"\n LLM Proxy starting on http://{host}:{port}")
-    print(f"   Set ANTHROPIC_BASE_URL=http://localhost:{port}")
-    print(f"   Set ANTHROPIC_API_KEY=proxy-key  (any value)\n")
-    uvicorn.run(app, host=host, port=port, log_level="info")
+    srv  = cfg.get("server", {})
+    host = srv.get("host", "0.0.0.0")
+    port = args.port or int(os.environ.get("PROXY_PORT", srv.get("port", 8082)))
+
+    use_https = args.https or srv.get("https", False)
+    ssl_cert  = args.ssl_cert or srv.get("ssl_cert", "cert.pem")
+    ssl_key   = args.ssl_key  or srv.get("ssl_key",  "key.pem")
+
+    if use_https:
+        # Auto-generate a self-signed cert if files don't exist
+        if not (os.path.exists(ssl_cert) and os.path.exists(ssl_key)):
+            print("\n🔐 Generating self-signed certificate...")
+            try:
+                import subprocess, sys
+                subprocess.run([
+                    sys.executable, "generate_certs.py",
+                    "--cert", ssl_cert, "--key", ssl_key
+                ], check=True)
+            except Exception as e:
+                print(f"  [ERROR] Could not generate certs: {e}")
+                print("  Run: python generate_certs.py  (requires: pip install cryptography)")
+                raise SystemExit(1)
+
+        scheme = "https"
+        print(f"\n🚀 LLM Proxy starting on https://{host}:{port}")
+        print(f"   ✅ Set ANTHROPIC_BASE_URL=https://localhost:{port}")
+        print(f"   ✅ Set ANTHROPIC_API_KEY=proxy-key  (any value)")
+        print(f"   ⚠️  If using self-signed cert, set: ANTHROPIC_UNSAFE_SKIP_VERIFY=true")
+        print(f"   📋 Claude Desktop config → see README for claude_desktop_config.json example\n")
+        uvicorn.run(app, host=host, port=port, log_level="info",
+                    ssl_certfile=ssl_cert, ssl_keyfile=ssl_key)
+    else:
+        print(f"\n🚀 LLM Proxy starting on http://{host}:{port}")
+        print(f"   ✅ Set ANTHROPIC_BASE_URL=http://localhost:{port}")
+        print(f"   ✅ Set ANTHROPIC_API_KEY=proxy-key  (any value)\n")
+        uvicorn.run(app, host=host, port=port, log_level="info")

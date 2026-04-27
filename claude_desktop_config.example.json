@@ -1,0 +1,36 @@
+{
+  "_instructions": "Copy the relevant block into your Claude Desktop config file.",
+  "_config_location": {
+    "windows": "%APPDATA%\\Claude\\claude_desktop_config.json",
+    "macos":   "~/Library/Application Support/Claude/claude_desktop_config.json",
+    "linux":   "~/.config/Claude/claude_desktop_config.json"
+  },
+
+  "_comment_http": "--- HTTP mode (default) ---",
+  "http_example": {
+    "mcpServers": {},
+    "env": {
+      "ANTHROPIC_BASE_URL": "http://localhost:8082",
+      "ANTHROPIC_API_KEY": "proxy-key"
+    }
+  },
+
+  "_comment_https": "--- HTTPS mode (self-signed cert) ---",
+  "https_example": {
+    "mcpServers": {},
+    "env": {
+      "ANTHROPIC_BASE_URL": "https://localhost:8082",
+      "ANTHROPIC_API_KEY": "proxy-key",
+      "ANTHROPIC_UNSAFE_SKIP_VERIFY": "true"
+    }
+  },
+
+  "_comment_trusted": "--- HTTPS with mkcert trusted cert (no skip-verify needed) ---",
+  "https_trusted_example": {
+    "mcpServers": {},
+    "env": {
+      "ANTHROPIC_BASE_URL": "https://localhost:8082",
+      "ANTHROPIC_API_KEY": "proxy-key"
+    }
+  }
+}

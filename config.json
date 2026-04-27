@@ -1,6 +1,12 @@
 {
   "_comment": "LLM Proxy config. Use ${ENV_VAR} for secrets. Remove unused providers.",
-  "server": { "host": "0.0.0.0", "port": 8082 },
+  "server": {
+    "host": "0.0.0.0",
+    "port": 8082,
+    "https": false,
+    "ssl_cert": "cert.pem",
+    "ssl_key": "key.pem"
+  },
   "providers": [
     {
       "name": "openai",    "type": "openai",
@@ -27,7 +33,17 @@
     {
       "name": "google",    "type": "google",
       "base_url": "https://generativelanguage.googleapis.com",
-      "api_key": "${GOOGLE_API_KEY}"
+      "api_key": "${GOOGLE_API_KEY}",
+      "_comment_models": "Optional: hardcode model list to avoid API call on startup. Remove this if you want dynamic fetch.",
+      "models": [
+        "gemini-2.5-pro-preview-05-06",
+        "gemini-2.5-flash-preview-04-17",
+        "gemini-2.0-flash",
+        "gemini-2.0-flash-lite",
+        "gemini-1.5-pro",
+        "gemini-1.5-flash",
+        "gemini-1.5-flash-8b"
+      ]
     },
     {
       "name": "ollama",    "type": "ollama",
